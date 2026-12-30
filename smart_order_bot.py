@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import logging
 import math
 import os
 import time
@@ -16,18 +17,31 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 from fastapi import FastAPI, HTTPException
 
 # ---------------------------------------------------------------------------
+# Logging (stdout so Render captures loop & skip decisions)
+# ---------------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] sniper: %(message)s",
+)
+logger = logging.getLogger("sniper")
+
+# ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
 def _env_bool(k: str, d: bool = False) -> bool:
     return os.getenv(k, str(d)).strip().lower() in ("1", "true", "yes", "on")
 
 def _env_float(k: str, d: float) -> float:
-    try: return float(os.getenv(k, d))
-    except Exception: return d
+    try:
+        return float(os.getenv(k, d))
+    except Exception:
+        return d
 
 def _env_int(k: str, d: int) -> int:
-    try: return int(os.getenv(k, d))
-    except Exception: return d
+    try:
+        return int(os.getenv(k, d))
+    except Exception:
+        return d
 
 ENV = os.getenv("KALSHI_ENV", "demo").strip().lower()  # "demo" or "prod"
 BASE_URL = (
@@ -35,7 +49,6 @@ BASE_URL = (
     if ENV == "prod"
     else "https://external-api.demo.kalshi.co"
 )
-# Dedicated read host required for GET requests (Kalshi Dec 2026 / Jan 2027 split)
 DEFAULT_READ_URL = (
     "https://external-api-read.kalshi.com"
     if ENV == "prod"
@@ -63,7 +76,7 @@ CFG = {
     "IOC_MAX_ATTEMPTS": _env_int("IOC_MAX_ATTEMPTS", 4),
     "IOC_RETRY_DELAY_S": _env_float("IOC_RETRY_DELAY_S", 0.25),
     "TAKE_PROFIT_PRICE": _env_float("TAKE_PROFIT_PRICE", 0.997),
-    # Trap / chaos filters (NO fee or EV gates)
+    # Trap / chaos filters
     "MIN_CUSHION_USD": _env_float("MIN_CUSHION_USD", 50.0),
     "MAX_SPOT_DIVERGENCE_USD": _env_float("MAX_SPOT_DIVERGENCE_USD", 35.0),
     "MIN_TOP_DEPTH": _env_float("MIN_TOP_DEPTH", 5.0),
@@ -120,7 +133,15 @@ def append_log(record: dict):
 
 def read_stats() -> dict:
     if not os.path.exists(LOG_PATH):
-        return {"total_entries": 0, "settled": 0, "pending": 0, "wins": 0, "losses": 0, "win_rate_pct": 0.0, "recent": []}
+        return {
+            "total_entries": 0,
+            "settled": 0,
+            "pending": 0,
+            "wins": 0,
+            "losses": 0,
+            "win_rate_pct": 0.0,
+            "recent": [],
+        }
     entries = {}
     outcomes = {}
     with open(LOG_PATH, "r", encoding="utf-8") as f:
@@ -170,14 +191,35 @@ STATE = {
     "armed": CFG["AUTO_ARM"],
     "killed": False,
     "entered_tickers": set(),
-    "pending_settlements": {},  # ticker -> side
+    "pending_settlements": {},
     "trades_today": 0,
     "start_balance_dollars": None,
     "last_decision": "booted",
     "last_signal": {},
+    "last_skip": None,
+    "recent_skips": deque(maxlen=50),
     "consecutive_errors": 0,
     "spot_history": deque(maxlen=120),
 }
+
+def record_skip(ticker: Optional[str], secs_left: Optional[float], reason: str, **detail) -> str:
+    entry = {
+        "ticker": ticker,
+        "secs_left": round(secs_left, 1) if isinstance(secs_left, (int, float)) else None,
+        "reason": reason,
+        "detail": detail,
+        "recorded_at": datetime.utcnow().isoformat() + "Z",
+    }
+    STATE["last_skip"] = entry
+    STATE["recent_skips"].append(entry)
+    logger.info(
+        "SKIP ticker=%s secs_left=%s reason=%s detail=%s",
+        ticker,
+        entry["secs_left"],
+        reason,
+        detail,
+    )
+    return reason
 
 def estimate_sigma_per_sqrt_s() -> float:
     hist = STATE["spot_history"]
@@ -346,7 +388,6 @@ async def place_take_profit_sell(
     count_str: str,
     tp_price: float,
 ) -> dict:
-    # Kalshi V2 prices are always quoted on the YES leg (side="ask" sells YES).
     yes_tp = tp_price if outcome_side == "yes" else (1.0 - tp_price)
     payload = {
         "ticker": ticker,
@@ -372,7 +413,7 @@ async def place_take_profit_sell(
     return res.json()
 
 # ---------------------------------------------------------------------------
-# Decision Engine (No EV / Fee Gate)
+# Decision Engine
 # ---------------------------------------------------------------------------
 def evaluate_entry(market: dict, ob: dict, cb: float, kr: float, balance: Optional[float]):
     ticker = market["ticker"]
@@ -380,56 +421,8 @@ def evaluate_entry(market: dict, ob: dict, cb: float, kr: float, balance: Option
     strike = float(market.get("floor_strike") or 0.0)
     mid_spot = 0.5 * (cb + kr)
     div = abs(cb - kr)
-
-    if STATE["killed"] or not STATE["armed"]:
-        return None, "killed_or_disarmed"
-    if ticker in STATE["entered_tickers"]:
-        return None, "already_entered_ticker"
-    if balance is not None:
-        if STATE["start_balance_dollars"] is None:
-            STATE["start_balance_dollars"] = balance
-        if (STATE["start_balance_dollars"] - balance) >= CFG["MAX_DAILY_LOSS_DOLLARS"]:
-            STATE["armed"] = False
-            return None, "daily_loss_limit_tripped"
-    if not (CFG["ENTRY_MIN_SECS"] <= secs <= CFG["ENTRY_MAX_SECS"]):
-        return None, f"outside_window_{secs:.0f}s"
-    if div > CFG["MAX_SPOT_DIVERGENCE_USD"]:
-        return None, f"spot_div_{div:.1f}"
-
     sigma = estimate_sigma_per_sqrt_s()
-    if sigma > CFG["MAX_SIGMA_PER_SQRT_S"]:
-        return None, f"high_vol_regime_{sigma:.6f}"
-
     vel = estimate_spot_velocity(10.0)
-    side = None
-    ask = 0.0
-    cushion = 0.0
-    count = 0.0
-
-    if mid_spot > strike:
-        cushion = min(cb - strike, kr - strike)
-        ask = ob["best_yes_ask"]
-        if (
-            cushion >= CFG["MIN_CUSHION_USD"]
-            and ob["yes_ask_sz"] >= CFG["MIN_TOP_DEPTH"]
-            and vel >= CFG["MAX_ADVERSE_VEL_USD_PER_S"]
-            and CFG["ENTRY_MIN_DOLLARS"] <= ask <= CFG["ENTRY_MAX_DOLLARS"]
-        ):
-            count = math.floor((CFG["MAX_COST_DOLLARS"] / ask) * 100) / 100.0
-            if count >= 0.01:
-                side = "yes"
-    elif mid_spot < strike:
-        cushion = min(strike - cb, strike - kr)
-        ask = ob["best_no_ask"]
-        if (
-            cushion >= CFG["MIN_CUSHION_USD"]
-            and ob["no_ask_sz"] >= CFG["MIN_TOP_DEPTH"]
-            and (-vel) >= CFG["MAX_ADVERSE_VEL_USD_PER_S"]
-            and CFG["ENTRY_MIN_DOLLARS"] <= ask <= CFG["ENTRY_MAX_DOLLARS"]
-        ):
-            count = math.floor((CFG["MAX_COST_DOLLARS"] / ask) * 100) / 100.0
-            if count >= 0.01:
-                side = "no"
 
     STATE["last_signal"] = {
         "ticker": ticker,
@@ -438,13 +431,100 @@ def evaluate_entry(market: dict, ob: dict, cb: float, kr: float, balance: Option
         "strike": strike,
         "yes_ask": ob["best_yes_ask"],
         "no_ask": ob["best_no_ask"],
+        "yes_ask_sz": ob["yes_ask_sz"],
+        "no_ask_sz": ob["no_ask_sz"],
         "vel_usd_s": round(vel, 2),
         "spot_div": round(div, 2),
         "sigma": round(sigma, 6),
     }
 
+    if STATE["killed"] or not STATE["armed"]:
+        return None, record_skip(
+            ticker, secs, "killed_or_disarmed",
+            armed=STATE["armed"], killed=STATE["killed"],
+        )
+    if ticker in STATE["entered_tickers"]:
+        return None, record_skip(ticker, secs, "already_entered_ticker")
+    if balance is not None:
+        if STATE["start_balance_dollars"] is None:
+            STATE["start_balance_dollars"] = balance
+        drawdown = STATE["start_balance_dollars"] - balance
+        if drawdown >= CFG["MAX_DAILY_LOSS_DOLLARS"]:
+            STATE["armed"] = False
+            return None, record_skip(
+                ticker, secs, "daily_loss_limit_tripped",
+                drawdown=round(drawdown, 4), limit=CFG["MAX_DAILY_LOSS_DOLLARS"],
+            )
+    if not (CFG["ENTRY_MIN_SECS"] <= secs <= CFG["ENTRY_MAX_SECS"]):
+        return None, record_skip(
+            ticker, secs, f"outside_window_{secs:.0f}s",
+            min_s=CFG["ENTRY_MIN_SECS"], max_s=CFG["ENTRY_MAX_SECS"],
+        )
+    if div > CFG["MAX_SPOT_DIVERGENCE_USD"]:
+        return None, record_skip(
+            ticker, secs, f"spot_div_{div:.1f}",
+            div=round(div, 2), max_div=CFG["MAX_SPOT_DIVERGENCE_USD"],
+        )
+    if sigma > CFG["MAX_SIGMA_PER_SQRT_S"]:
+        return None, record_skip(
+            ticker, secs, f"high_vol_regime_{sigma:.6f}",
+            sigma=round(sigma, 6), max_sigma=CFG["MAX_SIGMA_PER_SQRT_S"],
+        )
+
+    side = None
+    ask = 0.0
+    cushion = 0.0
+    count = 0.0
+    fail_reasons = []
+
+    if mid_spot > strike:
+        cushion = min(cb - strike, kr - strike)
+        ask = ob["best_yes_ask"]
+        if cushion < CFG["MIN_CUSHION_USD"]:
+            fail_reasons.append(f"cushion_yes:{cushion:.2f}<{CFG['MIN_CUSHION_USD']}")
+        if ob["yes_ask_sz"] < CFG["MIN_TOP_DEPTH"]:
+            fail_reasons.append(f"depth_yes:{ob['yes_ask_sz']}<{CFG['MIN_TOP_DEPTH']}")
+        if vel < CFG["MAX_ADVERSE_VEL_USD_PER_S"]:
+            fail_reasons.append(f"vel_yes:{vel:.2f}<{CFG['MAX_ADVERSE_VEL_USD_PER_S']}")
+        if not (CFG["ENTRY_MIN_DOLLARS"] <= ask <= CFG["ENTRY_MAX_DOLLARS"]):
+            fail_reasons.append(f"ask_yes:{ask:.4f} not in [{CFG['ENTRY_MIN_DOLLARS']},{CFG['ENTRY_MAX_DOLLARS']}]")
+        if not fail_reasons:
+            count = math.floor((CFG["MAX_COST_DOLLARS"] / ask) * 100) / 100.0
+            if count >= 0.01:
+                side = "yes"
+            else:
+                fail_reasons.append("count_lt_0.01")
+    elif mid_spot < strike:
+        cushion = min(strike - cb, strike - kr)
+        ask = ob["best_no_ask"]
+        if cushion < CFG["MIN_CUSHION_USD"]:
+            fail_reasons.append(f"cushion_no:{cushion:.2f}<{CFG['MIN_CUSHION_USD']}")
+        if ob["no_ask_sz"] < CFG["MIN_TOP_DEPTH"]:
+            fail_reasons.append(f"depth_no:{ob['no_ask_sz']}<{CFG['MIN_TOP_DEPTH']}")
+        if (-vel) < CFG["MAX_ADVERSE_VEL_USD_PER_S"]:
+            fail_reasons.append(f"vel_no:{(-vel):.2f}<{CFG['MAX_ADVERSE_VEL_USD_PER_S']}")
+        if not (CFG["ENTRY_MIN_DOLLARS"] <= ask <= CFG["ENTRY_MAX_DOLLARS"]):
+            fail_reasons.append(f"ask_no:{ask:.4f} not in [{CFG['ENTRY_MIN_DOLLARS']},{CFG['ENTRY_MAX_DOLLARS']}]")
+        if not fail_reasons:
+            count = math.floor((CFG["MAX_COST_DOLLARS"] / ask) * 100) / 100.0
+            if count >= 0.01:
+                side = "no"
+            else:
+                fail_reasons.append("count_lt_0.01")
+    else:
+        fail_reasons.append("spot_eq_strike")
+
     if side is None:
-        return None, "no_valid_setup"
+        return None, record_skip(
+            ticker, secs, "no_valid_setup",
+            mid_spot=round(mid_spot, 2),
+            strike=strike,
+            cushion=round(cushion, 2),
+            vel=round(vel, 2),
+            yes_ask=ob["best_yes_ask"],
+            no_ask=ob["best_no_ask"],
+            checks=fail_reasons,
+        )
 
     return {
         "ticker": ticker,
@@ -481,12 +561,14 @@ async def settlement_loop():
                             "result": result,
                             "outcome": outcome,
                         })
+                        logger.info("SETTLED ticker=%s side=%s result=%s outcome=%s", ticker, side, result, outcome)
                         STATE["pending_settlements"].pop(ticker, None)
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning("SETTLEMENT_ERR ticker=%s err=%s: %s", ticker, type(e).__name__, e)
             await asyncio.sleep(20.0)
 
 async def bot_loop():
+    logger.info("BOT_LOOP_START env=%s dry_run=%s series=%s", ENV, CFG["DRY_RUN"], CFG["SERIES_TICKER"])
     async with httpx.AsyncClient() as client:
         while True:
             t0 = time.time()
@@ -526,15 +608,22 @@ async def bot_loop():
                                 "tp_order_id": (tp_res or {}).get("order_id"),
                                 **signal,
                             })
+                            logger.info("ENTRY ticker=%s side=%s ask=%.4f filled=%.2f", signal["ticker"], signal["side"], signal["ask"], total_filled)
                             STATE["last_decision"] = f"filled_{signal['side']}_{total_filled:.2f}@{signal['ask']:.2f}"
                         else:
-                            STATE["last_decision"] = f"missed_ioc_{signal['side']}@{signal['ask']:.2f}"
+                            reason = record_skip(
+                                signal["ticker"], signal["secs_left"],
+                                f"missed_ioc_{signal['side']}@{signal['ask']:.2f}",
+                                side=signal["side"], ask=signal["ask"],
+                            )
+                            STATE["last_decision"] = reason
                 else:
-                    STATE["last_decision"] = "no_open_market"
+                    STATE["last_decision"] = record_skip(None, None, "no_open_market")
                 STATE["consecutive_errors"] = 0
             except Exception as e:
                 STATE["consecutive_errors"] += 1
-                STATE["last_decision"] = f"error: {type(e).__name__}: {e}"
+                err_reason = f"error: {type(e).__name__}: {e}"
+                STATE["last_decision"] = record_skip(None, None, err_reason)
             elapsed = time.time() - t0
             await asyncio.sleep(max(0.1, CFG["POLL_SECONDS"] - elapsed))
 
@@ -565,7 +654,16 @@ def status(token: str = ""):
         "consecutive_errors": STATE["consecutive_errors"],
         "last_decision": STATE["last_decision"],
         "last_signal": STATE["last_signal"],
+        "last_skip": STATE["last_skip"],
         "entered_tickers": list(STATE["entered_tickers"])[-10:],
+    }
+
+@app.get("/last-skip")
+def last_skip(token: str = ""):
+    check_auth(token)
+    return {
+        "last_skip": STATE["last_skip"],
+        "recent_skips": list(STATE["recent_skips"])[-15:][::-1],
     }
 
 @app.get("/stats")
