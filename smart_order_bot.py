@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 from fastapi import FastAPI, HTTPException
 
 # ---------------------------------------------------------------------------
-# Logging (stdout so Render captures loop & skip decisions)
+# Logging (stdout so Render captures actionable events only)
 # ---------------------------------------------------------------------------
 logging.basicConfig(
     level=logging.INFO,
@@ -25,6 +25,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("sniper")
 logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 
 # ---------------------------------------------------------------------------
 # Config
@@ -207,14 +208,21 @@ STATE = {
     "last_balance_dollars": None,
     "balance_backoff_until": 0.0,
     "last_429_log_at": 0.0,
+    "last_error_log_at": 0.0,
     "last_decision": "booted",
     "last_signal": {},
     "last_skip": None,
     "recent_skips": deque(maxlen=50),
     "consecutive_errors": 0,
     "spot_history": deque(maxlen=120),
-    "last_skip_log_key": None,
 }
+
+def log_throttled(kind: str, msg: str, interval_s: float = 30.0):
+    now = time.monotonic()
+    key = f"last_{kind}_log_at"
+    if now - STATE.get(key, 0.0) >= interval_s:
+        STATE[key] = now
+        logger.warning("%s %s", kind.upper(), msg)
 
 def record_skip(ticker: Optional[str], secs_left: Optional[float], reason: str, **detail) -> str:
     entry = {
@@ -226,16 +234,6 @@ def record_skip(ticker: Optional[str], secs_left: Optional[float], reason: str, 
     }
     STATE["last_skip"] = entry
     STATE["recent_skips"].append(entry)
-    key = (ticker, reason)
-    if key != STATE["last_skip_log_key"]:
-        STATE["last_skip_log_key"] = key
-        logger.info(
-            "SKIP ticker=%s secs_left=%s reason=%s detail=%s",
-            ticker,
-            entry["secs_left"],
-            reason,
-            detail,
-        )
     return reason
 
 def estimate_sigma_per_sqrt_s() -> float:
@@ -328,7 +326,11 @@ async def fetch_balance_dollars(client: httpx.AsyncClient) -> Optional[float]:
         res = await client.get(f"{READ_URL}{path}", headers=kalshi_headers("GET", path), timeout=3.0)
         res.raise_for_status()
         data = res.json()
-        bal = float(data["balance_dollars"]) if "balance_dollars" in data else float(data.get("balance", 0)) / 100.0
+        bal = (
+            float(data["balance_dollars"])
+            if "balance_dollars" in data
+            else float(data.get("balance", 0)) / 100.0
+        )
         STATE["last_balance_dollars"] = bal
         return bal
     except httpx.HTTPStatusError as e:
@@ -336,9 +338,7 @@ async def fetch_balance_dollars(client: httpx.AsyncClient) -> Optional[float]:
             retry_after = e.response.headers.get("Retry-After")
             wait_s = float(retry_after) if retry_after else 15.0
             STATE["balance_backoff_until"] = time.time() + max(5.0, min(wait_s, 60.0))
-            if (now - STATE["last_429_log_at"]) >= 30.0:
-                STATE["last_429_log_at"] = now
-                logger.warning("BALANCE_429 backing off %.1fs (entry loop untouched)", STATE["balance_backoff_until"] - time.time())
+            log_throttled("429", f"balance backoff {wait_s:.0f}s", 60.0)
             return STATE["last_balance_dollars"]
         raise
 
@@ -486,6 +486,7 @@ def evaluate_entry(market: dict, ob: dict, cb: float, kr: float, balance: Option
         drawdown = STATE["start_balance_dollars"] - balance
         if drawdown >= CFG["MAX_DAILY_LOSS_DOLLARS"]:
             STATE["armed"] = False
+            logger.warning("DAILY_LOSS_TRIP drawdown=%.4f limit=%.4f", drawdown, CFG["MAX_DAILY_LOSS_DOLLARS"])
             return None, record_skip(
                 ticker, secs, "daily_loss_limit_tripped",
                 drawdown=round(drawdown, 4), limit=CFG["MAX_DAILY_LOSS_DOLLARS"],
@@ -599,7 +600,7 @@ async def settlement_loop():
                         logger.info("SETTLED ticker=%s side=%s result=%s outcome=%s", ticker, side, result, outcome)
                         STATE["pending_settlements"].pop(ticker, None)
                 except Exception as e:
-                    logger.warning("SETTLEMENT_ERR ticker=%s err=%s: %s", ticker, type(e).__name__, e)
+                    log_throttled("settlement_err", f"{ticker} {type(e).__name__}: {e}", 60.0)
             await asyncio.sleep(20.0)
 
 async def bot_loop():
@@ -655,7 +656,14 @@ async def bot_loop():
                                 "tp_order_id": tp_order_id,
                                 **signal,
                             })
-                            logger.info("ENTRY ticker=%s side=%s ask=%.4f filled=%.2f", signal["ticker"], signal["side"], signal["ask"], total_filled)
+                            logger.info(
+                                "ENTRY ticker=%s side=%s ask=%.4f filled=%.2f",
+                                signal["ticker"], signal["side"], signal["ask"], total_filled,
+                            )
+                            logger.info(
+                                "TP ticker=%s side=%s px=%.4f qty=%.2f id=%s",
+                                signal["ticker"], signal["side"], CFG["TAKE_PROFIT_PRICE"], total_filled, tp_order_id,
+                            )
                             STATE["last_decision"] = f"filled_{signal['side']}_{total_filled:.2f}@{signal['ask']:.2f}"
                         else:
                             reason = record_skip(
@@ -671,6 +679,7 @@ async def bot_loop():
                 STATE["consecutive_errors"] += 1
                 err_reason = f"error: {type(e).__name__}: {e}"
                 STATE["last_decision"] = record_skip(None, None, err_reason)
+                log_throttled("error", err_reason, 30.0)
             elapsed = time.time() - t0
             await asyncio.sleep(max(0.1, CFG["POLL_SECONDS"] - elapsed))
 
@@ -725,12 +734,14 @@ def arm(token: str = ""):
     check_auth(token)
     STATE["killed"] = False
     STATE["armed"] = True
+    logger.info("STATE armed=True")
     return {"armed": True, "killed": False}
 
 @app.post("/disarm")
 def disarm(token: str = ""):
     check_auth(token)
     STATE["armed"] = False
+    logger.info("STATE armed=False")
     return {"armed": False}
 
 @app.post("/kill")
@@ -738,4 +749,5 @@ def kill(token: str = ""):
     check_auth(token)
     STATE["armed"] = False
     STATE["killed"] = True
+    logger.warning("STATE killed=True")
     return {"armed": False, "killed": True}
