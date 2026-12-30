@@ -24,6 +24,7 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] sniper: %(message)s",
 )
 logger = logging.getLogger("sniper")
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # ---------------------------------------------------------------------------
 # Config
@@ -140,10 +141,12 @@ def read_stats() -> dict:
             "wins": 0,
             "losses": 0,
             "win_rate_pct": 0.0,
+            "tp_placed": 0,
             "recent": [],
         }
     entries = {}
     outcomes = {}
+    tp_orders = {}
     with open(LOG_PATH, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -158,6 +161,8 @@ def read_stats() -> dict:
                 entries[ticker] = rec
             elif rec.get("event") == "settlement" and ticker:
                 outcomes[ticker] = rec
+            elif rec.get("event") == "take_profit_placed" and ticker:
+                tp_orders[ticker] = rec
 
     wins = sum(1 for t, o in outcomes.items() if t in entries and o.get("outcome") == "win")
     losses = sum(1 for t, o in outcomes.items() if t in entries and o.get("outcome") == "loss")
@@ -170,6 +175,9 @@ def read_stats() -> dict:
         if t in outcomes:
             row["outcome"] = outcomes[t].get("outcome")
             row["settled_result"] = outcomes[t].get("result")
+        elif t in tp_orders:
+            row["outcome"] = "tp_placed"
+            row["tp_order_id"] = tp_orders[t].get("tp_order_id")
         else:
             row["outcome"] = "pending"
         recent.append(row)
@@ -181,6 +189,7 @@ def read_stats() -> dict:
         "wins": wins,
         "losses": losses,
         "win_rate_pct": round(win_rate, 2),
+        "tp_placed": len(tp_orders),
         "recent": recent[::-1],
     }
 
@@ -192,14 +201,19 @@ STATE = {
     "killed": False,
     "entered_tickers": set(),
     "pending_settlements": {},
+    "tp_orders": {},
     "trades_today": 0,
     "start_balance_dollars": None,
+    "last_balance_dollars": None,
+    "balance_backoff_until": 0.0,
+    "last_429_log_at": 0.0,
     "last_decision": "booted",
     "last_signal": {},
     "last_skip": None,
     "recent_skips": deque(maxlen=50),
     "consecutive_errors": 0,
     "spot_history": deque(maxlen=120),
+    "last_skip_log_key": None,
 }
 
 def record_skip(ticker: Optional[str], secs_left: Optional[float], reason: str, **detail) -> str:
@@ -212,13 +226,16 @@ def record_skip(ticker: Optional[str], secs_left: Optional[float], reason: str, 
     }
     STATE["last_skip"] = entry
     STATE["recent_skips"].append(entry)
-    logger.info(
-        "SKIP ticker=%s secs_left=%s reason=%s detail=%s",
-        ticker,
-        entry["secs_left"],
-        reason,
-        detail,
-    )
+    key = (ticker, reason)
+    if key != STATE["last_skip_log_key"]:
+        STATE["last_skip_log_key"] = key
+        logger.info(
+            "SKIP ticker=%s secs_left=%s reason=%s detail=%s",
+            ticker,
+            entry["secs_left"],
+            reason,
+            detail,
+        )
     return reason
 
 def estimate_sigma_per_sqrt_s() -> float:
@@ -303,13 +320,27 @@ async def fetch_orderbook(client: httpx.AsyncClient, ticker: str) -> dict:
 async def fetch_balance_dollars(client: httpx.AsyncClient) -> Optional[float]:
     if not API_KEY_ID or PRIVATE_KEY is None:
         return None
+    now = time.time()
+    if now < STATE["balance_backoff_until"]:
+        return STATE["last_balance_dollars"]
     path = "/trade-api/v2/portfolio/balance"
-    res = await client.get(f"{READ_URL}{path}", headers=kalshi_headers("GET", path), timeout=3.0)
-    res.raise_for_status()
-    data = res.json()
-    if "balance_dollars" in data:
-        return float(data["balance_dollars"])
-    return float(data.get("balance", 0)) / 100.0
+    try:
+        res = await client.get(f"{READ_URL}{path}", headers=kalshi_headers("GET", path), timeout=3.0)
+        res.raise_for_status()
+        data = res.json()
+        bal = float(data["balance_dollars"]) if "balance_dollars" in data else float(data.get("balance", 0)) / 100.0
+        STATE["last_balance_dollars"] = bal
+        return bal
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 429:
+            retry_after = e.response.headers.get("Retry-After")
+            wait_s = float(retry_after) if retry_after else 15.0
+            STATE["balance_backoff_until"] = time.time() + max(5.0, min(wait_s, 60.0))
+            if (now - STATE["last_429_log_at"]) >= 30.0:
+                STATE["last_429_log_at"] = now
+                logger.warning("BALANCE_429 backing off %.1fs (entry loop untouched)", STATE["balance_backoff_until"] - time.time())
+            return STATE["last_balance_dollars"]
+        raise
 
 async def place_entry_with_retries(
     client: httpx.AsyncClient,
@@ -323,6 +354,7 @@ async def place_entry_with_retries(
     last_res = {}
     max_attempts = CFG["IOC_MAX_ATTEMPTS"]
     retry_delay_s = CFG["IOC_RETRY_DELAY_S"]
+    client_order_id = f"smart-{uuid.uuid4().hex[:16]}"
 
     for attempt in range(1, max_attempts + 1):
         if remaining <= 0:
@@ -336,7 +368,7 @@ async def place_entry_with_retries(
             "price": snap_price(yes_price, 0.01),
             "time_in_force": "immediate_or_cancel",
             "self_trade_prevention_type": "taker_at_cross",
-            "client_order_id": f"smart-{uuid.uuid4().hex[:16]}",
+            "client_order_id": client_order_id,
             "cancel_order_on_pause": True,
         }
         append_log({
@@ -347,6 +379,7 @@ async def place_entry_with_retries(
             "price": ask_price,
             "count": remaining,
             "attempt": attempt,
+            "client_order_id": client_order_id,
         })
         if CFG["DRY_RUN"]:
             return {"dry_run": True, "payload": payload}, remaining
@@ -369,6 +402,7 @@ async def place_entry_with_retries(
             "event": "order_result",
             "ticker": ticker,
             "attempt": attempt,
+            "client_order_id": client_order_id,
             "order_id": last_res.get("order_id"),
             "fill_count": filled,
             "remaining_count": remaining,
@@ -388,10 +422,11 @@ async def place_take_profit_sell(
     count_str: str,
     tp_price: float,
 ) -> dict:
+    v2_side = "ask" if outcome_side == "yes" else "bid"
     yes_tp = tp_price if outcome_side == "yes" else (1.0 - tp_price)
     payload = {
         "ticker": ticker,
-        "side": "ask",
+        "side": v2_side,
         "count": count_str,
         "price": f"{max(0.0001, min(0.9999, yes_tp)):.4f}",
         "time_in_force": "good_till_canceled",
@@ -597,15 +632,27 @@ async def bot_loop():
                                 f"{total_filled:.2f}",
                                 CFG["TAKE_PROFIT_PRICE"],
                             )
+                            tp_order_id = (tp_res or {}).get("order_id")
                             STATE["entered_tickers"].add(signal["ticker"])
                             STATE["pending_settlements"][signal["ticker"]] = signal["side"]
+                            if tp_order_id:
+                                STATE["tp_orders"][signal["ticker"]] = tp_order_id
                             STATE["trades_today"] += 1
+                            append_log({
+                                "event": "take_profit_placed",
+                                "dry_run": CFG["DRY_RUN"],
+                                "ticker": signal["ticker"],
+                                "side": signal["side"],
+                                "count": total_filled,
+                                "tp_price": CFG["TAKE_PROFIT_PRICE"],
+                                "tp_order_id": tp_order_id,
+                            })
                             append_log({
                                 "event": "entry",
                                 "dry_run": CFG["DRY_RUN"],
                                 "filled_count": total_filled,
                                 "tp_price": CFG["TAKE_PROFIT_PRICE"],
-                                "tp_order_id": (tp_res or {}).get("order_id"),
+                                "tp_order_id": tp_order_id,
                                 **signal,
                             })
                             logger.info("ENTRY ticker=%s side=%s ask=%.4f filled=%.2f", signal["ticker"], signal["side"], signal["ask"], total_filled)
@@ -651,7 +698,9 @@ def status(token: str = ""):
         "env": ENV,
         "trades_today": STATE["trades_today"],
         "pending_settlements": len(STATE["pending_settlements"]),
+        "tp_orders_active": len(STATE["tp_orders"]),
         "consecutive_errors": STATE["consecutive_errors"],
+        "balance_backoff_remaining_s": round(max(0.0, STATE["balance_backoff_until"] - time.time()), 1),
         "last_decision": STATE["last_decision"],
         "last_signal": STATE["last_signal"],
         "last_skip": STATE["last_skip"],
