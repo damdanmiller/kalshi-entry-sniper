@@ -90,7 +90,7 @@ CFG = {
     "MIN_TOP_DEPTH": _env_float("MIN_TOP_DEPTH", 5.0),
     "MAX_ADVERSE_VEL_USD_PER_S": _env_float("MAX_ADVERSE_VEL_USD_PER_S", -3.0),
     "MAX_SIGMA_PER_SQRT_S": _env_float("MAX_SIGMA_PER_SQRT_S", 0.00035),
-    # Account-level safety
+    # Bot-only realized daily loss safety (ignores manual trades)
     "MAX_DAILY_LOSS_DOLLARS": _env_float("MAX_DAILY_LOSS_DOLLARS", 2.00),
 }
 
@@ -200,6 +200,7 @@ def read_stats() -> dict:
         if t in outcomes:
             row["outcome"] = outcomes[t].get("outcome")
             row["settled_result"] = outcomes[t].get("result")
+            row["realized_pnl"] = outcomes[t].get("realized_pnl")
         elif t in tp_orders:
             row["outcome"] = "tp_placed"
             row["tp_order_id"] = tp_orders[t].get("tp_order_id")
@@ -225,11 +226,12 @@ STATE = {
     "armed": CFG["AUTO_ARM"],
     "killed": False,
     "entered_tickers": set(),
+    "entry_meta": {},  # ticker -> {"ask": float, "filled_count": float}
     "pending_settlements": {},
     "tp_orders": {},
     "trades_today": 0,
-    "start_balance_dollars": None,
-    "start_balance_day": None,
+    "bot_realized_pnl_today": 0.0,
+    "pnl_day": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
     "last_balance_dollars": None,
     "last_balance_fetched_at": 0.0,
     "balance_dirty": True,
@@ -256,10 +258,18 @@ STATE = {
     "market_from_cache": False,
 }
 
+def _roll_pnl_day_if_needed():
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if STATE["pnl_day"] != today_utc:
+        STATE["pnl_day"] = today_utc
+        STATE["bot_realized_pnl_today"] = 0.0
+        STATE["trades_today"] = 0
+
 def hydrate_state_from_log():
     if not os.path.exists(LOG_PATH):
         return
     today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    STATE["pnl_day"] = today_utc
     try:
         with open(LOG_PATH, "r", encoding="utf-8") as f:
             for line in f:
@@ -272,16 +282,27 @@ def hydrate_state_from_log():
                     continue
                 ev = rec.get("event")
                 ticker = rec.get("ticker")
+                logged_at = str(rec.get("logged_at") or "")
                 if ev == "entry" and ticker:
                     STATE["entered_tickers"].add(ticker)
                     side = rec.get("side")
                     if side in ("yes", "no"):
                         STATE["pending_settlements"][ticker] = side
-                    logged_at = str(rec.get("logged_at") or "")
+                    STATE["entry_meta"][ticker] = {
+                        "ask": float(rec.get("ask") or 0.0),
+                        "filled_count": float(rec.get("filled_count") or 0.0),
+                    }
                     if logged_at.startswith(today_utc):
                         STATE["trades_today"] += 1
                 elif ev == "settlement" and ticker:
                     STATE["pending_settlements"].pop(ticker, None)
+                    if logged_at.startswith(today_utc) and rec.get("realized_pnl") is not None:
+                        try:
+                            STATE["bot_realized_pnl_today"] = round(
+                                STATE["bot_realized_pnl_today"] + float(rec["realized_pnl"]), 4
+                            )
+                        except Exception:
+                            pass
                 elif ev == "take_profit_placed" and ticker and rec.get("tp_order_id"):
                     STATE["tp_orders"][ticker] = rec["tp_order_id"]
     except Exception as exc:
@@ -524,10 +545,6 @@ async def fetch_balance_dollars(client: httpx.AsyncClient, force: bool = False) 
         STATE["last_balance_dollars"] = bal
         STATE["last_balance_fetched_at"] = time.time()
         STATE["balance_dirty"] = False
-        today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        if STATE["start_balance_dollars"] is None or STATE["start_balance_day"] != today_utc:
-            STATE["start_balance_dollars"] = bal
-            STATE["start_balance_day"] = today_utc
         return bal
     except httpx.HTTPStatusError as e:
         if e.response is not None and e.response.status_code == 429:
@@ -731,6 +748,8 @@ def evaluate_entry(market: dict, ob: dict, cb: float, kr: float, balance: Option
     sigma = estimate_sigma_per_sqrt_s()
     vel = estimate_spot_velocity(10.0)
 
+    _roll_pnl_day_if_needed()
+
     STATE["last_signal"] = {
         "ticker": ticker,
         "secs_left": round(secs, 1),
@@ -752,19 +771,20 @@ def evaluate_entry(market: dict, ob: dict, cb: float, kr: float, balance: Option
         )
     if ticker in STATE["entered_tickers"]:
         return None, record_skip(ticker, secs, "already_entered_ticker")
-    if balance is not None:
-        today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        if STATE["start_balance_dollars"] is None or STATE["start_balance_day"] != today_utc:
-            STATE["start_balance_dollars"] = balance
-            STATE["start_balance_day"] = today_utc
-        drawdown = STATE["start_balance_dollars"] - balance
-        if drawdown >= CFG["MAX_DAILY_LOSS_DOLLARS"]:
-            STATE["armed"] = False
-            logger.warning("DAILY_LOSS_TRIP drawdown=%.4f limit=%.4f", drawdown, CFG["MAX_DAILY_LOSS_DOLLARS"])
-            return None, record_skip(
-                ticker, secs, "daily_loss_limit_tripped",
-                drawdown=round(drawdown, 4), limit=CFG["MAX_DAILY_LOSS_DOLLARS"],
-            )
+
+    # Bot-only realized P&L guard (unaffected by manual trades / locked cash)
+    bot_loss = -STATE["bot_realized_pnl_today"]
+    if bot_loss >= CFG["MAX_DAILY_LOSS_DOLLARS"]:
+        STATE["armed"] = False
+        logger.warning(
+            "DAILY_LOSS_TRIP bot_realized_loss=%.4f limit=%.4f",
+            bot_loss, CFG["MAX_DAILY_LOSS_DOLLARS"],
+        )
+        return None, record_skip(
+            ticker, secs, "daily_loss_limit_tripped",
+            bot_realized_loss=round(bot_loss, 4), limit=CFG["MAX_DAILY_LOSS_DOLLARS"],
+        )
+
     if not (CFG["ENTRY_MIN_SECS"] <= secs <= CFG["ENTRY_MAX_SECS"]):
         return None, record_skip(
             ticker, secs, f"outside_window_{secs:.0f}s",
@@ -875,15 +895,29 @@ async def settlement_loop():
                     result = (m.get("result") or "").lower()
                     if result in ("yes", "no"):
                         outcome = "win" if result == side else "loss"
+                        meta = STATE["entry_meta"].get(ticker, {})
+                        ask = float(meta.get("ask") or 0.0)
+                        qty = float(meta.get("filled_count") or 0.0)
+                        realized_pnl = round(
+                            ((1.0 - ask) * qty) if outcome == "win" else (-ask * qty), 4
+                        )
+                        _roll_pnl_day_if_needed()
+                        STATE["bot_realized_pnl_today"] = round(
+                            STATE["bot_realized_pnl_today"] + realized_pnl, 4
+                        )
                         append_log({
                             "event": "settlement",
                             "ticker": ticker,
                             "picked_side": side,
                             "result": result,
                             "outcome": outcome,
+                            "realized_pnl": realized_pnl,
                         })
                         STATE["balance_dirty"] = True
-                        logger.info("SETTLED ticker=%s side=%s result=%s outcome=%s", ticker, side, result, outcome)
+                        logger.info(
+                            "SETTLED ticker=%s side=%s result=%s outcome=%s pnl=%.4f",
+                            ticker, side, result, outcome, realized_pnl,
+                        )
                         STATE["pending_settlements"].pop(ticker, None)
                 except httpx.HTTPStatusError as e:
                     if e.response is not None and e.response.status_code == 429:
@@ -928,6 +962,10 @@ async def bot_loop():
                         )
                         if total_filled > 0:
                             STATE["entered_tickers"].add(signal["ticker"])
+                            STATE["entry_meta"][signal["ticker"]] = {
+                                "ask": signal["ask"],
+                                "filled_count": total_filled,
+                            }
                             STATE["pending_settlements"][signal["ticker"]] = signal["side"]
                             STATE["trades_today"] += 1
                             STATE["balance_dirty"] = True
@@ -1020,6 +1058,7 @@ def check_auth(token: str = ""):
 @app.get("/status")
 def status(token: str = ""):
     check_auth(token)
+    _roll_pnl_day_if_needed()
     cached_m = STATE["cached_market"] or {}
     ob_age = (time.time() - STATE["last_orderbook_at"]) if STATE["last_orderbook_at"] else None
     return {
@@ -1034,8 +1073,10 @@ def status(token: str = ""):
             "entry_max_dollars": CFG["ENTRY_MAX_DOLLARS"],
             "take_profit_price": CFG["TAKE_PROFIT_PRICE"],
             "balance_poll_interval_s": CFG["BALANCE_POLL_INTERVAL_S"],
+            "max_daily_loss_dollars": CFG["MAX_DAILY_LOSS_DOLLARS"],
         },
         "trades_today": STATE["trades_today"],
+        "bot_realized_pnl_today": STATE["bot_realized_pnl_today"],
         "pending_settlements": len(STATE["pending_settlements"]),
         "tp_orders_active": len(STATE["tp_orders"]),
         "consecutive_errors": STATE["consecutive_errors"],
