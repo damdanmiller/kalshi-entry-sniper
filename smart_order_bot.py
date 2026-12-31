@@ -227,6 +227,7 @@ STATE = {
     "killed": False,
     "entered_tickers": set(),
     "entry_meta": {},  # ticker -> {"ask": float, "filled_count": float}
+    "bot_positions": {},  # ticker -> remaining bot-owned contract count
     "pending_settlements": {},
     "tp_orders": {},
     "trades_today": 0,
@@ -288,14 +289,19 @@ def hydrate_state_from_log():
                     side = rec.get("side")
                     if side in ("yes", "no"):
                         STATE["pending_settlements"][ticker] = side
+                    filled = float(rec.get("filled_count") or 0.0)
                     STATE["entry_meta"][ticker] = {
                         "ask": float(rec.get("ask") or 0.0),
-                        "filled_count": float(rec.get("filled_count") or 0.0),
+                        "filled_count": filled,
                     }
+                    STATE["bot_positions"][ticker] = round(
+                        STATE["bot_positions"].get(ticker, 0.0) + filled, 2
+                    )
                     if logged_at.startswith(today_utc):
                         STATE["trades_today"] += 1
                 elif ev == "settlement" and ticker:
                     STATE["pending_settlements"].pop(ticker, None)
+                    STATE["bot_positions"].pop(ticker, None)
                     if logged_at.startswith(today_utc) and rec.get("realized_pnl") is not None:
                         try:
                             STATE["bot_realized_pnl_today"] = round(
@@ -305,6 +311,11 @@ def hydrate_state_from_log():
                             pass
                 elif ev == "take_profit_placed" and ticker and rec.get("tp_order_id"):
                     STATE["tp_orders"][ticker] = rec["tp_order_id"]
+                    tp_qty = float(rec.get("count") or 0.0)
+                    if tp_qty > 0 and ticker in STATE["bot_positions"]:
+                        STATE["bot_positions"][ticker] = round(
+                            max(0.0, STATE["bot_positions"][ticker] - tp_qty), 2
+                        )
     except Exception as exc:
         logger.warning("STATE_HYDRATE_ERR %s: %s", type(exc).__name__, exc)
 
@@ -691,13 +702,19 @@ async def place_take_profit_sell(
     outcome_side: str,
     count_str: str,
     tp_price: float,
+    held_qty: float,
 ) -> dict:
+    requested_qty = float(count_str)
+    clamped_qty = math.floor(min(max(0.0, requested_qty), max(0.0, held_qty)) * 100) / 100.0
+    if clamped_qty <= 0:
+        return {"skipped": True, "reason": "no_held_qty", "count": 0.0}
+
     v2_side = "ask" if outcome_side == "yes" else "bid"
     yes_tp = tp_price if outcome_side == "yes" else (1.0 - tp_price)
     payload = {
         "ticker": ticker,
         "side": v2_side,
-        "count": count_str,
+        "count": f"{clamped_qty:.2f}",
         "price": f"{max(0.0001, min(0.9999, yes_tp)):.4f}",
         "time_in_force": "good_till_canceled",
         "self_trade_prevention_type": "maker",
@@ -705,7 +722,7 @@ async def place_take_profit_sell(
         "cancel_order_on_pause": True,
     }
     if CFG["DRY_RUN"]:
-        return {"dry_run": True, "payload": payload}
+        return {"dry_run": True, "count": clamped_qty, "payload": payload}
 
     path = "/trade-api/v2/portfolio/events/orders"
     last_exc: Optional[Exception] = None
@@ -727,7 +744,9 @@ async def place_take_profit_sell(
                     res.status_code, payload, res.text[:500],
                 )
             res.raise_for_status()
-            return res.json()
+            out = res.json()
+            out["_exit_count"] = clamped_qty
+            return out
         except Exception as exc:
             last_exc = exc
             if attempt < 3:
@@ -919,6 +938,7 @@ async def settlement_loop():
                             ticker, side, result, outcome, realized_pnl,
                         )
                         STATE["pending_settlements"].pop(ticker, None)
+                        STATE["bot_positions"].pop(ticker, None)
                 except httpx.HTTPStatusError as e:
                     if e.response is not None and e.response.status_code == 429:
                         STATE["settlement_429_count"] += 1
@@ -966,6 +986,9 @@ async def bot_loop():
                                 "ask": signal["ask"],
                                 "filled_count": total_filled,
                             }
+                            STATE["bot_positions"][signal["ticker"]] = round(
+                                STATE["bot_positions"].get(signal["ticker"], 0.0) + total_filled, 2
+                            )
                             STATE["pending_settlements"][signal["ticker"]] = signal["side"]
                             STATE["trades_today"] += 1
                             STATE["balance_dirty"] = True
@@ -982,6 +1005,7 @@ async def bot_loop():
                             )
 
                             tp_order_id = None
+                            held_qty = STATE["bot_positions"].get(signal["ticker"], 0.0)
                             try:
                                 tp_res = await place_take_profit_sell(
                                     client,
@@ -989,30 +1013,39 @@ async def bot_loop():
                                     signal["side"],
                                     f"{total_filled:.2f}",
                                     CFG["TAKE_PROFIT_PRICE"],
+                                    held_qty,
                                 )
-                                tp_order_id = (tp_res or {}).get("order_id")
-                                if tp_order_id:
-                                    STATE["tp_orders"][signal["ticker"]] = tp_order_id
-                                append_log({
-                                    "event": "take_profit_placed",
-                                    "dry_run": CFG["DRY_RUN"],
-                                    "ticker": signal["ticker"],
-                                    "side": signal["side"],
-                                    "count": total_filled,
-                                    "tp_price": CFG["TAKE_PROFIT_PRICE"],
-                                    "tp_order_id": tp_order_id,
-                                })
-                                logger.info(
-                                    "TP ticker=%s side=%s px=%.4f qty=%.2f id=%s",
-                                    signal["ticker"], signal["side"], CFG["TAKE_PROFIT_PRICE"], total_filled, tp_order_id,
-                                )
+                                if (tp_res or {}).get("skipped"):
+                                    logger.info("TP_SKIP ticker=%s reason=%s", signal["ticker"], tp_res.get("reason"))
+                                else:
+                                    tp_order_id = (tp_res or {}).get("order_id")
+                                    used_qty = float((tp_res or {}).get("_exit_count") or (tp_res or {}).get("count") or 0.0)
+                                    if used_qty > 0:
+                                        STATE["bot_positions"][signal["ticker"]] = round(
+                                            max(0.0, STATE["bot_positions"][signal["ticker"]] - used_qty), 2
+                                        )
+                                    if tp_order_id:
+                                        STATE["tp_orders"][signal["ticker"]] = tp_order_id
+                                    append_log({
+                                        "event": "take_profit_placed",
+                                        "dry_run": CFG["DRY_RUN"],
+                                        "ticker": signal["ticker"],
+                                        "side": signal["side"],
+                                        "count": used_qty,
+                                        "tp_price": CFG["TAKE_PROFIT_PRICE"],
+                                        "tp_order_id": tp_order_id,
+                                    })
+                                    logger.info(
+                                        "TP ticker=%s side=%s px=%.4f qty=%.2f id=%s",
+                                        signal["ticker"], signal["side"], CFG["TAKE_PROFIT_PRICE"], used_qty, tp_order_id,
+                                    )
                             except Exception as tp_exc:
                                 append_log({
                                     "event": "take_profit_failed",
                                     "dry_run": CFG["DRY_RUN"],
                                     "ticker": signal["ticker"],
                                     "side": signal["side"],
-                                    "count": total_filled,
+                                    "count": held_qty,
                                     "tp_price": CFG["TAKE_PROFIT_PRICE"],
                                     "error": f"{type(tp_exc).__name__}: {tp_exc}",
                                 })
