@@ -602,6 +602,20 @@ async def place_entry_with_retries(
                 if total_filled > 0:
                     break
                 res.raise_for_status()
+            if 400 <= res.status_code < 500:
+                body_text = res.text[:500]
+                logger.warning(
+                    "ORDER_4XX status=%s payload=%s body=%s",
+                    res.status_code, payload, body_text,
+                )
+                append_log({
+                    "event": "order_4xx_body",
+                    "ticker": ticker,
+                    "attempt": attempt,
+                    "status_code": res.status_code,
+                    "payload": payload,
+                    "body": body_text,
+                })
             res.raise_for_status()
             last_res = res.json()
         except httpx.HTTPStatusError as exc:
@@ -690,6 +704,11 @@ async def place_take_profit_sell(
                 if attempt < 3:
                     await asyncio.sleep(_retry_after_seconds(res, 0.5, 0.25, 2.0))
                     continue
+            if 400 <= res.status_code < 500:
+                logger.warning(
+                    "TP_4XX status=%s payload=%s body=%s",
+                    res.status_code, payload, res.text[:500],
+                )
             res.raise_for_status()
             return res.json()
         except Exception as exc:
