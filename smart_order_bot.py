@@ -8,7 +8,7 @@ import time
 import uuid
 from collections import deque
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 import httpx
@@ -57,17 +57,23 @@ DEFAULT_READ_URL = (
     else "https://external-api-read.demo.kalshi.co"
 )
 READ_URL = os.getenv("KALSHI_READ_URL", DEFAULT_READ_URL).rstrip("/")
+if READ_URL == BASE_URL:
+    logger.warning("READ_URL matches BASE_URL (%s); prefer separate read host", READ_URL)
 
 API_KEY_ID = os.getenv("KALSHI_API_KEY_ID", "").strip()
 PRIVATE_KEY_PEM = os.getenv("KALSHI_PRIVATE_KEY_PEM", "").replace("\\n", "\n").strip()
 CONTROL_TOKEN = os.getenv("CONTROL_TOKEN", "").strip()
 LOG_PATH = os.getenv("TRADE_LOG_PATH", "trade_log.jsonl").strip()
+SIGNED_READS = _env_bool("SIGNED_READS", True)
 
 CFG = {
     "AUTO_ARM": _env_bool("AUTO_ARM", False),
     "DRY_RUN": _env_bool("DRY_RUN", True),
     "SERIES_TICKER": os.getenv("SERIES_TICKER", "KXBTC15M").strip(),
     "POLL_SECONDS": _env_float("POLL_SECONDS", 1.0),
+    "MARKET_CACHE_TTL_S": _env_float("MARKET_CACHE_TTL_S", 5.0),
+    "MAX_ORDERBOOK_AGE_S": _env_float("MAX_ORDERBOOK_AGE_S", 3.0),
+    "BALANCE_POLL_INTERVAL_S": _env_float("BALANCE_POLL_INTERVAL_S", 30.0),
     # Budget & narrow entry bounds
     "MAX_COST_DOLLARS": _env_float("MAX_COST_DOLLARS", 0.30),
     "ENTRY_MIN_DOLLARS": _env_float("ENTRY_MIN_DOLLARS", 0.97),
@@ -121,6 +127,11 @@ def kalshi_headers(method: str, path: str) -> dict:
         "Content-Type": "application/json",
     }
 
+def read_headers(path: str) -> dict:
+    if not SIGNED_READS:
+        return {}
+    return kalshi_headers("GET", path)
+
 def snap_price(price: float, step: float = 0.01) -> str:
     snapped = round(round(price / step) * step, 4)
     return f"{max(0.0001, min(0.9999, snapped)):.4f}"
@@ -128,10 +139,20 @@ def snap_price(price: float, step: float = 0.01) -> str:
 # ---------------------------------------------------------------------------
 # JSONL Trade & Outcome Logger
 # ---------------------------------------------------------------------------
+def _ensure_log_dir():
+    parent = os.path.dirname(LOG_PATH)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
 def append_log(record: dict):
-    record["logged_at"] = datetime.utcnow().isoformat() + "Z"
-    with open(LOG_PATH, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record) + "\n")
+    record["logged_at"] = datetime.now(timezone.utc).isoformat()
+    try:
+        _ensure_log_dir()
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+            f.flush()
+    except Exception as exc:
+        logger.warning("LOG_WRITE_ERR %s: %s", type(exc).__name__, exc)
 
 def read_stats() -> dict:
     if not os.path.exists(LOG_PATH):
@@ -148,22 +169,25 @@ def read_stats() -> dict:
     entries = {}
     outcomes = {}
     tp_orders = {}
-    with open(LOG_PATH, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except Exception:
-                continue
-            ticker = rec.get("ticker")
-            if rec.get("event") == "entry" and ticker:
-                entries[ticker] = rec
-            elif rec.get("event") == "settlement" and ticker:
-                outcomes[ticker] = rec
-            elif rec.get("event") == "take_profit_placed" and ticker:
-                tp_orders[ticker] = rec
+    try:
+        with open(LOG_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                ticker = rec.get("ticker")
+                if rec.get("event") == "entry" and ticker:
+                    entries[ticker] = rec
+                elif rec.get("event") == "settlement" and ticker:
+                    outcomes[ticker] = rec
+                elif rec.get("event") == "take_profit_placed" and ticker:
+                    tp_orders[ticker] = rec
+    except Exception as exc:
+        logger.warning("LOG_READ_ERR %s: %s", type(exc).__name__, exc)
 
     wins = sum(1 for t, o in outcomes.items() if t in entries and o.get("outcome") == "win")
     losses = sum(1 for t, o in outcomes.items() if t in entries and o.get("outcome") == "loss")
@@ -205,17 +229,63 @@ STATE = {
     "tp_orders": {},
     "trades_today": 0,
     "start_balance_dollars": None,
+    "start_balance_day": None,
     "last_balance_dollars": None,
+    "last_balance_fetched_at": 0.0,
+    "balance_dirty": True,
     "balance_backoff_until": 0.0,
+    "orderbook_backoff_until": 0.0,
+    "settlement_backoff_until": 0.0,
+    "last_orderbook": None,
+    "last_orderbook_at": 0.0,
     "last_429_log_at": 0.0,
     "last_error_log_at": 0.0,
+    "last_settlement_err_log_at": 0.0,
     "last_decision": "booted",
     "last_signal": {},
     "last_skip": None,
     "recent_skips": deque(maxlen=50),
     "consecutive_errors": 0,
     "spot_history": deque(maxlen=120),
+    "cached_market": None,
+    "cached_market_close_ts": None,
+    "cached_market_fetched_at": 0.0,
+    "market_429_count": 0,
+    "orderbook_429_count": 0,
+    "settlement_429_count": 0,
+    "market_from_cache": False,
 }
+
+def hydrate_state_from_log():
+    if not os.path.exists(LOG_PATH):
+        return
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    try:
+        with open(LOG_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                ev = rec.get("event")
+                ticker = rec.get("ticker")
+                if ev == "entry" and ticker:
+                    STATE["entered_tickers"].add(ticker)
+                    side = rec.get("side")
+                    if side in ("yes", "no"):
+                        STATE["pending_settlements"][ticker] = side
+                    logged_at = str(rec.get("logged_at") or "")
+                    if logged_at.startswith(today_utc):
+                        STATE["trades_today"] += 1
+                elif ev == "settlement" and ticker:
+                    STATE["pending_settlements"].pop(ticker, None)
+                elif ev == "take_profit_placed" and ticker and rec.get("tp_order_id"):
+                    STATE["tp_orders"][ticker] = rec["tp_order_id"]
+    except Exception as exc:
+        logger.warning("STATE_HYDRATE_ERR %s: %s", type(exc).__name__, exc)
 
 def log_throttled(kind: str, msg: str, interval_s: float = 30.0):
     now = time.monotonic()
@@ -230,11 +300,22 @@ def record_skip(ticker: Optional[str], secs_left: Optional[float], reason: str, 
         "secs_left": round(secs_left, 1) if isinstance(secs_left, (int, float)) else None,
         "reason": reason,
         "detail": detail,
-        "recorded_at": datetime.utcnow().isoformat() + "Z",
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
     }
     STATE["last_skip"] = entry
     STATE["recent_skips"].append(entry)
     return reason
+
+def _retry_after_seconds(resp: Optional[httpx.Response], default_s: float, min_s: float = 0.5, max_s: float = 30.0) -> float:
+    if resp is None:
+        return default_s
+    raw = resp.headers.get("Retry-After")
+    if raw:
+        try:
+            return max(min_s, min(float(raw), max_s))
+        except Exception:
+            pass
+    return min(default_s, 3.0)
 
 def estimate_sigma_per_sqrt_s() -> float:
     hist = STATE["spot_history"]
@@ -273,54 +354,163 @@ async def fetch_spot(client: httpx.AsyncClient) -> tuple[float, float]:
     kr = float(kr_res.json()["result"]["XXBTZUSD"]["c"][0])
     return cb, kr
 
+def _parse_close_ts(market: dict) -> Optional[float]:
+    close_ts = market.get("close_time") or market.get("expiration_time")
+    if not close_ts:
+        return None
+    try:
+        return datetime.fromisoformat(str(close_ts).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+def _cached_market_if_valid(now_ts: float, allow_expired_ttl: bool = False) -> Optional[dict]:
+    cached = STATE["cached_market"]
+    close_ts = STATE["cached_market_close_ts"]
+    if not cached or close_ts is None:
+        STATE["market_from_cache"] = False
+        return None
+    secs_left = close_ts - now_ts
+    min_floor = min(1.0, float(CFG["ENTRY_MIN_SECS"]))
+    if secs_left < min_floor:
+        STATE["cached_market"] = None
+        STATE["cached_market_close_ts"] = None
+        STATE["market_from_cache"] = False
+        return None
+    if not allow_expired_ttl and (now_ts - STATE["cached_market_fetched_at"]) > CFG["MARKET_CACHE_TTL_S"]:
+        return None
+    out = dict(cached)
+    out["_secs_left"] = secs_left
+    STATE["market_from_cache"] = True
+    return out
+
 async def fetch_active_market(client: httpx.AsyncClient) -> Optional[dict]:
+    now_ts = time.time()
+    fresh_cached = _cached_market_if_valid(now_ts, allow_expired_ttl=False)
+    if fresh_cached is not None:
+        return fresh_cached
+
     path = "/trade-api/v2/markets"
-    res = await client.get(
-        f"{READ_URL}{path}",
-        params={"series_ticker": CFG["SERIES_TICKER"], "status": "open"},
-        timeout=4.0,
-    )
-    res.raise_for_status()
+    try:
+        res = await client.get(
+            f"{READ_URL}{path}",
+            params={"series_ticker": CFG["SERIES_TICKER"], "status": "open"},
+            headers=read_headers(path),
+            timeout=4.0,
+        )
+        if res.status_code == 429:
+            STATE["market_429_count"] += 1
+            log_throttled("429", "markets lookup throttled; using cached contract if live", 15.0)
+            return _cached_market_if_valid(now_ts, allow_expired_ttl=True)
+        res.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        if exc.response is not None and exc.response.status_code == 429:
+            STATE["market_429_count"] += 1
+            log_throttled("429", "markets lookup throttled; using cached contract if live", 15.0)
+            return _cached_market_if_valid(now_ts, allow_expired_ttl=True)
+        raise
+
     markets = res.json().get("markets", [])
-    now = time.time()
     best = None
     best_secs = float("inf")
+    best_close_ts = None
+    min_floor = min(1.0, float(CFG["ENTRY_MIN_SECS"]))
     for m in markets:
-        close_ts = m.get("close_time")
-        if not close_ts:
+        close_ts = _parse_close_ts(m)
+        if close_ts is None:
             continue
-        dt = datetime.fromisoformat(close_ts.replace("Z", "+00:00")).timestamp()
-        secs = dt - now
-        if 1 < secs < best_secs:
+        secs = close_ts - now_ts
+        if secs >= min_floor and secs < best_secs:
             best_secs = secs
+            best_close_ts = close_ts
             m["_secs_left"] = secs
             best = m
-    return best
 
-async def fetch_orderbook(client: httpx.AsyncClient, ticker: str) -> dict:
+    if best is not None:
+        STATE["cached_market"] = dict(best)
+        STATE["cached_market_close_ts"] = best_close_ts
+        STATE["cached_market_fetched_at"] = now_ts
+        STATE["market_from_cache"] = False
+        return best
+
+    return _cached_market_if_valid(now_ts, allow_expired_ttl=True)
+
+def _best_level(levels: list, want_highest: bool = True) -> tuple[float, float]:
+    best_px, best_sz = 0.0, 0.0
+    for row in levels or []:
+        if not isinstance(row, (list, tuple)) or len(row) < 2:
+            continue
+        try:
+            px = float(row[0])
+            sz = float(row[1])
+        except Exception:
+            continue
+        if sz <= 0:
+            continue
+        if best_px == 0.0 or (px > best_px if want_highest else px < best_px):
+            best_px, best_sz = px, sz
+    return best_px, best_sz
+
+def _fresh_cached_orderbook(ticker: str, now_ts: float) -> Optional[dict]:
+    cached_ob = STATE["last_orderbook"]
+    if not cached_ob or cached_ob.get("_ticker") != ticker:
+        return None
+    if (now_ts - STATE["last_orderbook_at"]) > CFG["MAX_ORDERBOOK_AGE_S"]:
+        return None
+    return cached_ob
+
+async def fetch_orderbook(client: httpx.AsyncClient, ticker: str) -> Optional[dict]:
+    now = time.time()
+    if now < STATE["orderbook_backoff_until"]:
+        return _fresh_cached_orderbook(ticker, now)
+
     path = f"/trade-api/v2/markets/{ticker}/orderbook"
-    res = await client.get(f"{READ_URL}{path}", timeout=3.0)
-    res.raise_for_status()
+    try:
+        res = await client.get(f"{READ_URL}{path}", headers=read_headers(path), timeout=3.0)
+        if res.status_code == 429:
+            STATE["orderbook_429_count"] += 1
+            wait_s = _retry_after_seconds(res, 1.5, 0.5, 10.0)
+            STATE["orderbook_backoff_until"] = time.time() + wait_s
+            log_throttled("429", f"orderbook backoff {wait_s:.1f}s for {ticker}", 15.0)
+            return _fresh_cached_orderbook(ticker, time.time())
+        res.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        if exc.response is not None and exc.response.status_code == 429:
+            STATE["orderbook_429_count"] += 1
+            wait_s = _retry_after_seconds(exc.response, 1.5, 0.5, 10.0)
+            STATE["orderbook_backoff_until"] = time.time() + wait_s
+            log_throttled("429", f"orderbook backoff {wait_s:.1f}s for {ticker}", 15.0)
+            return _fresh_cached_orderbook(ticker, time.time())
+        raise
+
     ob = res.json().get("orderbook_fp", {})
-    yes_bids = ob.get("yes_dollars", [])
-    no_bids = ob.get("no_dollars", [])
-    best_yes_bid = float(yes_bids[-1][0]) if yes_bids else 0.0
-    best_yes_bid_sz = float(yes_bids[-1][1]) if yes_bids else 0.0
-    best_no_bid = float(no_bids[-1][0]) if no_bids else 0.0
-    best_no_bid_sz = float(no_bids[-1][1]) if no_bids else 0.0
-    return {
+    best_yes_bid, best_yes_bid_sz = _best_level(ob.get("yes_dollars", []), want_highest=True)
+    best_no_bid, best_no_bid_sz = _best_level(ob.get("no_dollars", []), want_highest=True)
+    parsed = {
+        "_ticker": ticker,
         "best_yes_ask": round(1.0 - best_no_bid, 4) if best_no_bid > 0 else 1.0,
         "best_no_ask": round(1.0 - best_yes_bid, 4) if best_yes_bid > 0 else 1.0,
         "yes_ask_sz": best_no_bid_sz,
         "no_ask_sz": best_yes_bid_sz,
     }
+    STATE["last_orderbook"] = parsed
+    STATE["last_orderbook_at"] = time.time()
+    return parsed
 
-async def fetch_balance_dollars(client: httpx.AsyncClient) -> Optional[float]:
+async def fetch_balance_dollars(client: httpx.AsyncClient, force: bool = False) -> Optional[float]:
     if not API_KEY_ID or PRIVATE_KEY is None:
         return None
     now = time.time()
     if now < STATE["balance_backoff_until"]:
         return STATE["last_balance_dollars"]
+    due = (
+        force
+        or STATE["balance_dirty"]
+        or STATE["last_balance_dollars"] is None
+        or (now - STATE["last_balance_fetched_at"]) >= CFG["BALANCE_POLL_INTERVAL_S"]
+    )
+    if not due:
+        return STATE["last_balance_dollars"]
+
     path = "/trade-api/v2/portfolio/balance"
     try:
         res = await client.get(f"{READ_URL}{path}", headers=kalshi_headers("GET", path), timeout=3.0)
@@ -332,12 +522,17 @@ async def fetch_balance_dollars(client: httpx.AsyncClient) -> Optional[float]:
             else float(data.get("balance", 0)) / 100.0
         )
         STATE["last_balance_dollars"] = bal
+        STATE["last_balance_fetched_at"] = time.time()
+        STATE["balance_dirty"] = False
+        today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if STATE["start_balance_dollars"] is None or STATE["start_balance_day"] != today_utc:
+            STATE["start_balance_dollars"] = bal
+            STATE["start_balance_day"] = today_utc
         return bal
     except httpx.HTTPStatusError as e:
-        if e.response.status_code == 429:
-            retry_after = e.response.headers.get("Retry-After")
-            wait_s = float(retry_after) if retry_after else 15.0
-            STATE["balance_backoff_until"] = time.time() + max(5.0, min(wait_s, 60.0))
+        if e.response is not None and e.response.status_code == 429:
+            wait_s = _retry_after_seconds(e.response, 5.0, 2.0, 30.0)
+            STATE["balance_backoff_until"] = time.time() + wait_s
             log_throttled("429", f"balance backoff {wait_s:.0f}s", 60.0)
             return STATE["last_balance_dollars"]
         raise
@@ -354,13 +549,13 @@ async def place_entry_with_retries(
     last_res = {}
     max_attempts = CFG["IOC_MAX_ATTEMPTS"]
     retry_delay_s = CFG["IOC_RETRY_DELAY_S"]
-    client_order_id = f"smart-{uuid.uuid4().hex[:16]}"
 
     for attempt in range(1, max_attempts + 1):
         if remaining <= 0:
             break
         v2_side = "bid" if outcome_side == "yes" else "ask"
         yes_price = ask_price if outcome_side == "yes" else (1.0 - ask_price)
+        attempt_client_order_id = f"smart-{uuid.uuid4().hex[:16]}"
         payload = {
             "ticker": ticker,
             "side": v2_side,
@@ -368,7 +563,7 @@ async def place_entry_with_retries(
             "price": snap_price(yes_price, 0.01),
             "time_in_force": "immediate_or_cancel",
             "self_trade_prevention_type": "taker_at_cross",
-            "client_order_id": client_order_id,
+            "client_order_id": attempt_client_order_id,
             "cancel_order_on_pause": True,
         }
         append_log({
@@ -379,20 +574,64 @@ async def place_entry_with_retries(
             "price": ask_price,
             "count": remaining,
             "attempt": attempt,
-            "client_order_id": client_order_id,
+            "client_order_id": attempt_client_order_id,
         })
         if CFG["DRY_RUN"]:
             return {"dry_run": True, "payload": payload}, remaining
 
         path = "/trade-api/v2/portfolio/events/orders"
-        res = await client.post(
-            f"{BASE_URL}{path}",
-            headers=kalshi_headers("POST", path),
-            json=payload,
-            timeout=4.0,
-        )
-        res.raise_for_status()
-        last_res = res.json()
+        try:
+            res = await client.post(
+                f"{BASE_URL}{path}",
+                headers=kalshi_headers("POST", path),
+                json=payload,
+                timeout=4.0,
+            )
+            if res.status_code == 429 or res.status_code >= 500:
+                wait_s = _retry_after_seconds(res, retry_delay_s, 0.1, 2.0)
+                append_log({
+                    "event": "order_retryable_status",
+                    "ticker": ticker,
+                    "attempt": attempt,
+                    "status_code": res.status_code,
+                    "wait_s": wait_s,
+                })
+                if attempt < max_attempts:
+                    await asyncio.sleep(wait_s)
+                    continue
+                if total_filled > 0:
+                    break
+                res.raise_for_status()
+            res.raise_for_status()
+            last_res = res.json()
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code if exc.response is not None else 0
+            append_log({
+                "event": "order_http_error",
+                "ticker": ticker,
+                "attempt": attempt,
+                "status_code": status_code,
+                "filled_so_far": total_filled,
+            })
+            if status_code == 429 or status_code >= 500:
+                wait_s = _retry_after_seconds(exc.response, retry_delay_s, 0.1, 2.0)
+                if attempt < max_attempts:
+                    await asyncio.sleep(wait_s)
+                    continue
+            if total_filled > 0:
+                break
+            raise
+        except Exception as exc:
+            append_log({
+                "event": "order_error",
+                "ticker": ticker,
+                "attempt": attempt,
+                "error": f"{type(exc).__name__}: {exc}",
+                "filled_so_far": total_filled,
+            })
+            if total_filled > 0:
+                break
+            raise
 
         filled = float(last_res.get("fill_count_fp") or last_res.get("fill_count") or 0.0)
         total_filled = round(total_filled + filled, 2)
@@ -402,7 +641,7 @@ async def place_entry_with_retries(
             "event": "order_result",
             "ticker": ticker,
             "attempt": attempt,
-            "client_order_id": client_order_id,
+            "client_order_id": attempt_client_order_id,
             "order_id": last_res.get("order_id"),
             "fill_count": filled,
             "remaining_count": remaining,
@@ -438,14 +677,28 @@ async def place_take_profit_sell(
         return {"dry_run": True, "payload": payload}
 
     path = "/trade-api/v2/portfolio/events/orders"
-    res = await client.post(
-        f"{BASE_URL}{path}",
-        headers=kalshi_headers("POST", path),
-        json=payload,
-        timeout=4.0,
-    )
-    res.raise_for_status()
-    return res.json()
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, 4):
+        try:
+            res = await client.post(
+                f"{BASE_URL}{path}",
+                headers=kalshi_headers("POST", path),
+                json=payload,
+                timeout=4.0,
+            )
+            if res.status_code == 429 or res.status_code >= 500:
+                if attempt < 3:
+                    await asyncio.sleep(_retry_after_seconds(res, 0.5, 0.25, 2.0))
+                    continue
+            res.raise_for_status()
+            return res.json()
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 3:
+                await asyncio.sleep(0.5)
+                continue
+            raise last_exc
+    return {}
 
 # ---------------------------------------------------------------------------
 # Decision Engine
@@ -481,8 +734,10 @@ def evaluate_entry(market: dict, ob: dict, cb: float, kr: float, balance: Option
     if ticker in STATE["entered_tickers"]:
         return None, record_skip(ticker, secs, "already_entered_ticker")
     if balance is not None:
-        if STATE["start_balance_dollars"] is None:
+        today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if STATE["start_balance_dollars"] is None or STATE["start_balance_day"] != today_utc:
             STATE["start_balance_dollars"] = balance
+            STATE["start_balance_day"] = today_utc
         drawdown = STATE["start_balance_dollars"] - balance
         if drawdown >= CFG["MAX_DAILY_LOSS_DOLLARS"]:
             STATE["armed"] = False
@@ -582,9 +837,20 @@ def evaluate_entry(market: dict, ob: dict, cb: float, kr: float, balance: Option
 async def settlement_loop():
     async with httpx.AsyncClient() as client:
         while True:
+            now = time.time()
+            if now < STATE["settlement_backoff_until"]:
+                await asyncio.sleep(min(10.0, STATE["settlement_backoff_until"] - now))
+                continue
             for ticker, side in list(STATE["pending_settlements"].items()):
+                path = f"/trade-api/v2/markets/{ticker}"
                 try:
-                    res = await client.get(f"{READ_URL}/trade-api/v2/markets/{ticker}", timeout=4.0)
+                    res = await client.get(f"{READ_URL}{path}", headers=read_headers(path), timeout=4.0)
+                    if res.status_code == 429:
+                        STATE["settlement_429_count"] += 1
+                        wait_s = _retry_after_seconds(res, 5.0, 2.0, 30.0)
+                        STATE["settlement_backoff_until"] = time.time() + wait_s
+                        log_throttled("settlement_err", f"{ticker} 429 backoff {wait_s:.0f}s", 60.0)
+                        break
                     res.raise_for_status()
                     m = res.json().get("market", {})
                     result = (m.get("result") or "").lower()
@@ -597,8 +863,17 @@ async def settlement_loop():
                             "result": result,
                             "outcome": outcome,
                         })
+                        STATE["balance_dirty"] = True
                         logger.info("SETTLED ticker=%s side=%s result=%s outcome=%s", ticker, side, result, outcome)
                         STATE["pending_settlements"].pop(ticker, None)
+                except httpx.HTTPStatusError as e:
+                    if e.response is not None and e.response.status_code == 429:
+                        STATE["settlement_429_count"] += 1
+                        wait_s = _retry_after_seconds(e.response, 5.0, 2.0, 30.0)
+                        STATE["settlement_backoff_until"] = time.time() + wait_s
+                        log_throttled("settlement_err", f"{ticker} 429 backoff {wait_s:.0f}s", 60.0)
+                        break
+                    log_throttled("settlement_err", f"{ticker} {type(e).__name__}: {e}", 60.0)
                 except Exception as e:
                     log_throttled("settlement_err", f"{ticker} {type(e).__name__}: {e}", 60.0)
             await asyncio.sleep(20.0)
@@ -614,6 +889,13 @@ async def bot_loop():
                 market = await fetch_active_market(client)
                 if market:
                     ob = await fetch_orderbook(client, market["ticker"])
+                    if ob is None:
+                        STATE["last_decision"] = record_skip(
+                            market["ticker"], market.get("_secs_left"), "orderbook_throttled_stale_or_missing"
+                        )
+                        elapsed = time.time() - t0
+                        await asyncio.sleep(max(0.1, CFG["POLL_SECONDS"] - elapsed))
+                        continue
                     bal = await fetch_balance_dollars(client)
                     signal, reason = evaluate_entry(market, ob, cb, kr, bal)
                     STATE["last_decision"] = reason
@@ -626,44 +908,62 @@ async def bot_loop():
                             signal["target_count"],
                         )
                         if total_filled > 0:
-                            tp_res = await place_take_profit_sell(
-                                client,
-                                signal["ticker"],
-                                signal["side"],
-                                f"{total_filled:.2f}",
-                                CFG["TAKE_PROFIT_PRICE"],
-                            )
-                            tp_order_id = (tp_res or {}).get("order_id")
                             STATE["entered_tickers"].add(signal["ticker"])
                             STATE["pending_settlements"][signal["ticker"]] = signal["side"]
-                            if tp_order_id:
-                                STATE["tp_orders"][signal["ticker"]] = tp_order_id
                             STATE["trades_today"] += 1
-                            append_log({
-                                "event": "take_profit_placed",
-                                "dry_run": CFG["DRY_RUN"],
-                                "ticker": signal["ticker"],
-                                "side": signal["side"],
-                                "count": total_filled,
-                                "tp_price": CFG["TAKE_PROFIT_PRICE"],
-                                "tp_order_id": tp_order_id,
-                            })
+                            STATE["balance_dirty"] = True
                             append_log({
                                 "event": "entry",
                                 "dry_run": CFG["DRY_RUN"],
                                 "filled_count": total_filled,
                                 "tp_price": CFG["TAKE_PROFIT_PRICE"],
-                                "tp_order_id": tp_order_id,
                                 **signal,
                             })
                             logger.info(
                                 "ENTRY ticker=%s side=%s ask=%.4f filled=%.2f",
                                 signal["ticker"], signal["side"], signal["ask"], total_filled,
                             )
-                            logger.info(
-                                "TP ticker=%s side=%s px=%.4f qty=%.2f id=%s",
-                                signal["ticker"], signal["side"], CFG["TAKE_PROFIT_PRICE"], total_filled, tp_order_id,
-                            )
+
+                            tp_order_id = None
+                            try:
+                                tp_res = await place_take_profit_sell(
+                                    client,
+                                    signal["ticker"],
+                                    signal["side"],
+                                    f"{total_filled:.2f}",
+                                    CFG["TAKE_PROFIT_PRICE"],
+                                )
+                                tp_order_id = (tp_res or {}).get("order_id")
+                                if tp_order_id:
+                                    STATE["tp_orders"][signal["ticker"]] = tp_order_id
+                                append_log({
+                                    "event": "take_profit_placed",
+                                    "dry_run": CFG["DRY_RUN"],
+                                    "ticker": signal["ticker"],
+                                    "side": signal["side"],
+                                    "count": total_filled,
+                                    "tp_price": CFG["TAKE_PROFIT_PRICE"],
+                                    "tp_order_id": tp_order_id,
+                                })
+                                logger.info(
+                                    "TP ticker=%s side=%s px=%.4f qty=%.2f id=%s",
+                                    signal["ticker"], signal["side"], CFG["TAKE_PROFIT_PRICE"], total_filled, tp_order_id,
+                                )
+                            except Exception as tp_exc:
+                                append_log({
+                                    "event": "take_profit_failed",
+                                    "dry_run": CFG["DRY_RUN"],
+                                    "ticker": signal["ticker"],
+                                    "side": signal["side"],
+                                    "count": total_filled,
+                                    "tp_price": CFG["TAKE_PROFIT_PRICE"],
+                                    "error": f"{type(tp_exc).__name__}: {tp_exc}",
+                                })
+                                logger.warning(
+                                    "TP_ERR ticker=%s %s: %s",
+                                    signal["ticker"], type(tp_exc).__name__, tp_exc,
+                                )
+
                             STATE["last_decision"] = f"filled_{signal['side']}_{total_filled:.2f}@{signal['ask']:.2f}"
                         else:
                             reason = record_skip(
@@ -685,6 +985,7 @@ async def bot_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    hydrate_state_from_log()
     t1 = asyncio.create_task(bot_loop())
     t2 = asyncio.create_task(settlement_loop())
     yield
@@ -700,16 +1001,34 @@ def check_auth(token: str = ""):
 @app.get("/status")
 def status(token: str = ""):
     check_auth(token)
+    cached_m = STATE["cached_market"] or {}
+    ob_age = (time.time() - STATE["last_orderbook_at"]) if STATE["last_orderbook_at"] else None
     return {
         "armed": STATE["armed"],
         "killed": STATE["killed"],
         "dry_run": CFG["DRY_RUN"],
         "env": ENV,
+        "signed_reads": SIGNED_READS,
+        "config_summary": {
+            "max_cost_dollars": CFG["MAX_COST_DOLLARS"],
+            "entry_min_dollars": CFG["ENTRY_MIN_DOLLARS"],
+            "entry_max_dollars": CFG["ENTRY_MAX_DOLLARS"],
+            "take_profit_price": CFG["TAKE_PROFIT_PRICE"],
+            "balance_poll_interval_s": CFG["BALANCE_POLL_INTERVAL_S"],
+        },
         "trades_today": STATE["trades_today"],
         "pending_settlements": len(STATE["pending_settlements"]),
         "tp_orders_active": len(STATE["tp_orders"]),
         "consecutive_errors": STATE["consecutive_errors"],
+        "market_429_count": STATE["market_429_count"],
+        "orderbook_429_count": STATE["orderbook_429_count"],
+        "settlement_429_count": STATE["settlement_429_count"],
+        "market_from_cache": STATE["market_from_cache"],
+        "cached_ticker": cached_m.get("ticker"),
+        "orderbook_age_s": round(ob_age, 2) if ob_age is not None else None,
+        "orderbook_backoff_remaining_s": round(max(0.0, STATE["orderbook_backoff_until"] - time.time()), 1),
         "balance_backoff_remaining_s": round(max(0.0, STATE["balance_backoff_until"] - time.time()), 1),
+        "settlement_backoff_remaining_s": round(max(0.0, STATE["settlement_backoff_until"] - time.time()), 1),
         "last_decision": STATE["last_decision"],
         "last_signal": STATE["last_signal"],
         "last_skip": STATE["last_skip"],
