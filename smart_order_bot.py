@@ -77,12 +77,13 @@ CFG = {
     # Budget & narrow entry bounds
     "MAX_COST_DOLLARS": _env_float("MAX_COST_DOLLARS", 0.30),
     "ENTRY_MIN_DOLLARS": _env_float("ENTRY_MIN_DOLLARS", 0.97),
-    "ENTRY_MAX_DOLLARS": _env_float("ENTRY_MAX_DOLLARS", 0.99),
+    "ENTRY_MAX_DOLLARS": _env_float("ENTRY_MAX_DOLLARS", 0.998),
     "ENTRY_MIN_SECS": _env_float("ENTRY_MIN_SECS", 1.0),
     "ENTRY_MAX_SECS": _env_float("ENTRY_MAX_SECS", 240.0),
     # Retries & automated take-profit exit
     "IOC_MAX_ATTEMPTS": _env_int("IOC_MAX_ATTEMPTS", 4),
     "IOC_RETRY_DELAY_S": _env_float("IOC_RETRY_DELAY_S", 0.25),
+    "ORDER_400_COOLDOWN_S": _env_float("ORDER_400_COOLDOWN_S", 60.0),
     "TAKE_PROFIT_PRICE": _env_float("TAKE_PROFIT_PRICE", 0.997),
     # Trap / chaos filters
     "MIN_CUSHION_USD": _env_float("MIN_CUSHION_USD", 50.0),
@@ -132,9 +133,14 @@ def read_headers(path: str) -> dict:
         return {}
     return kalshi_headers("GET", path)
 
-def snap_price(price: float, step: float = 0.01) -> str:
+def snap_price(
+    price: float,
+    step: float = 0.01,
+    min_price: float = 0.01,
+    max_price: float = 0.99,
+) -> str:
     snapped = round(round(price / step) * step, 4)
-    return f"{max(0.0001, min(0.9999, snapped)):.4f}"
+    return f"{max(min_price, min(max_price, snapped)):.4f}"
 
 # ---------------------------------------------------------------------------
 # JSONL Trade & Outcome Logger
@@ -228,6 +234,7 @@ STATE = {
     "entered_tickers": set(),
     "entry_meta": {},  # ticker -> {"ask": float, "filled_count": float}
     "bot_positions": {},  # ticker -> remaining bot-owned contract count
+    "order_400_cooldowns": {},  # (ticker, side) -> monotonic expiry
     "pending_settlements": {},
     "tp_orders": {},
     "trades_today": 0,
@@ -582,13 +589,14 @@ async def place_entry_with_retries(
         if remaining <= 0:
             break
         v2_side = "bid" if outcome_side == "yes" else "ask"
-        yes_price = ask_price if outcome_side == "yes" else (1.0 - ask_price)
+        raw_yes_price = ask_price if outcome_side == "yes" else (1.0 - ask_price)
+        snapped_price = snap_price(raw_yes_price, 0.01, min_price=0.01, max_price=0.99)
         attempt_client_order_id = f"smart-{uuid.uuid4().hex[:16]}"
         payload = {
             "ticker": ticker,
             "side": v2_side,
             "count": f"{remaining:.2f}",
-            "price": snap_price(yes_price, 0.01),
+            "price": snapped_price,
             "time_in_force": "immediate_or_cancel",
             "self_trade_prevention_type": "taker_at_cross",
             "client_order_id": attempt_client_order_id,
@@ -632,6 +640,9 @@ async def place_entry_with_retries(
                 res.raise_for_status()
             if 400 <= res.status_code < 500:
                 body_text = res.text[:500]
+                STATE["order_400_cooldowns"][(ticker, outcome_side)] = (
+                    time.monotonic() + CFG["ORDER_400_COOLDOWN_S"]
+                )
                 logger.warning(
                     "ORDER_4XX status=%s payload=%s body=%s",
                     res.status_code, payload, body_text,
@@ -644,7 +655,9 @@ async def place_entry_with_retries(
                     "payload": payload,
                     "body": body_text,
                 })
-            res.raise_for_status()
+                if total_filled > 0:
+                    break
+                res.raise_for_status()
             last_res = res.json()
         except httpx.HTTPStatusError as exc:
             status_code = exc.response.status_code if exc.response is not None else 0
@@ -655,6 +668,10 @@ async def place_entry_with_retries(
                 "status_code": status_code,
                 "filled_so_far": total_filled,
             })
+            if 400 <= status_code < 500:
+                if total_filled > 0:
+                    break
+                raise
             if status_code == 429 or status_code >= 500:
                 wait_s = _retry_after_seconds(exc.response, retry_delay_s, 0.1, 2.0)
                 if attempt < max_attempts:
@@ -715,7 +732,7 @@ async def place_take_profit_sell(
         "ticker": ticker,
         "side": v2_side,
         "count": f"{clamped_qty:.2f}",
-        "price": f"{max(0.0001, min(0.9999, yes_tp)):.4f}",
+        "price": snap_price(yes_tp, 0.01, min_price=0.01, max_price=0.99),
         "time_in_force": "good_till_canceled",
         "self_trade_prevention_type": "maker",
         "client_order_id": f"tp-{uuid.uuid4().hex[:16]}",
@@ -837,6 +854,8 @@ def evaluate_entry(market: dict, ob: dict, cb: float, kr: float, balance: Option
             fail_reasons.append(f"vel_yes:{vel:.2f}<{CFG['MAX_ADVERSE_VEL_USD_PER_S']}")
         if not (CFG["ENTRY_MIN_DOLLARS"] <= ask <= CFG["ENTRY_MAX_DOLLARS"]):
             fail_reasons.append(f"ask_yes:{ask:.4f} not in [{CFG['ENTRY_MIN_DOLLARS']},{CFG['ENTRY_MAX_DOLLARS']}]")
+        if STATE["order_400_cooldowns"].get((ticker, "yes"), 0.0) > time.monotonic():
+            fail_reasons.append("order_400_cooldown_yes")
         if not fail_reasons:
             count = math.floor((CFG["MAX_COST_DOLLARS"] / ask) * 100) / 100.0
             if count >= 0.01:
@@ -854,6 +873,8 @@ def evaluate_entry(market: dict, ob: dict, cb: float, kr: float, balance: Option
             fail_reasons.append(f"vel_no:{(-vel):.2f}<{CFG['MAX_ADVERSE_VEL_USD_PER_S']}")
         if not (CFG["ENTRY_MIN_DOLLARS"] <= ask <= CFG["ENTRY_MAX_DOLLARS"]):
             fail_reasons.append(f"ask_no:{ask:.4f} not in [{CFG['ENTRY_MIN_DOLLARS']},{CFG['ENTRY_MAX_DOLLARS']}]")
+        if STATE["order_400_cooldowns"].get((ticker, "no"), 0.0) > time.monotonic():
+            fail_reasons.append("order_400_cooldown_no")
         if not fail_reasons:
             count = math.floor((CFG["MAX_COST_DOLLARS"] / ask) * 100) / 100.0
             if count >= 0.01:
